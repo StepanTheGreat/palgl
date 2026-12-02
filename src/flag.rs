@@ -1,13 +1,20 @@
 macro_rules! decl_bit_constants {
-    ($interface:ty => { $($(#[$meta:meta])* $name:ident => $value:ident),* $(,)? }) => {
+    ($interface:ty = $ty:ty => { $($(#[$meta:meta])* $name:ident => $value:ident),* $(,)? }) => {
         $(
             $(#[$meta])*
-            pub const $name: $interface = <$interface>::$value;
+            pub const $name: $ty = <$interface>::$value.bits();
         )*
     };
 }
 
-decl_bit_constants!(wgpu::BufferUsages => {
+
+pub type TextureUsages = u32;
+pub type Backends = u32;
+pub type BufferUsages = u32;
+pub type ColorWrites = u32;
+pub type ShaderStages = u32;
+
+decl_bit_constants!(wgpu::BufferUsages = BufferUsages => {
     /// Allow a buffer to be mapped for reading using [`Buffer::map_async`] + [`Buffer::get_mapped_range`].
     /// This does not include creating a buffer with [`BufferDescriptor::mapped_at_creation`] set.
     ///
@@ -38,18 +45,9 @@ decl_bit_constants!(wgpu::BufferUsages => {
 
     /// Allow a buffer to be a [`BufferBindingType::Uniform`] inside a bind group.
     BUFFER_USAGE_UNIFORM => UNIFORM,
-
-    /// Allow a buffer to be a [`BufferBindingType::Storage`] inside a bind group.
-    BUFFER_USAGE_STORAGE => STORAGE,
-
-    /// Allow a buffer to be the indirect buffer in an indirect draw call.
-    BUFFER_USAGE_INDIRECT => INDIRECT,
-
-    /// Allow a buffer to be the destination buffer for a [`CommandEncoder::resolve_query_set`] operation.
-    BUFFER_USAGE_QUERY_RESOLVE => QUERY_RESOLVE,
 });
 
-decl_bit_constants!(wgpu::ShaderStages => {
+decl_bit_constants!(wgpu::ShaderStages = ShaderStages => {
     /// Binding is not visible from any shader stage.
     SHADER_STAGES_NONE => NONE,
 
@@ -59,14 +57,11 @@ decl_bit_constants!(wgpu::ShaderStages => {
     /// Binding is visible from the fragment shader of a render pipeline.
     SHADER_STAGES_FRAGMENT => FRAGMENT,
 
-    /// Binding is visible from the compute shader of a compute pipeline.
-    SHADER_STAGES_COMPUTE => COMPUTE,
-
     /// Binding is visible from the vertex and fragment shaders of a render pipeline.
     SHADER_STAGES_VERTEX_FRAGMENT => VERTEX_FRAGMENT,
 });
 
-decl_bit_constants!(wgpu::TextureUsages => {
+decl_bit_constants!(wgpu::TextureUsages = TextureUsages => {
     /// Allows a texture to be the source in a [`CommandEncoder::copy_texture_to_buffer`] or
     /// [`CommandEncoder::copy_texture_to_texture`] operation.
     TEXTURE_STORAGE_COPY_SRC => COPY_SRC,
@@ -78,16 +73,13 @@ decl_bit_constants!(wgpu::TextureUsages => {
     /// Allows a texture to be a [`BindingType::Texture`] in a bind group.
     TEXTURE_STORAGE_TEXTURE_BINDING => TEXTURE_BINDING,
 
-    /// Allows a texture to be a [`BindingType::StorageTexture`] in a bind group.
-    TEXTURE_STORAGE_STORAGE_BINDING => STORAGE_BINDING,
-
     /// Allows a texture to be an output attachment of a render pass.
     ///
     /// Consider adding [`TextureUsages::TRANSIENT_ATTACHMENT`] if the contents are not reused.
     TEXTURE_STORAGE_RENDER_ATTACHMENT => RENDER_ATTACHMENT,
 });
 
-decl_bit_constants!(wgpu::Backends => {
+decl_bit_constants!(wgpu::Backends = Backends => {
     /// All the apis that wgpu offers first tier of support for.
     ///
     /// * [`Backends::VULKAN`]
@@ -112,4 +104,19 @@ decl_bit_constants!(wgpu::Backends => {
     /// Supported on Linux/Android, the web through webassembly via WebGL, and Windows and
     /// macOS/iOS via ANGLE
     BACKEND_GL => GL,
+});
+
+decl_bit_constants!(wgpu::ColorWrites = ColorWrites => {
+    /// Enable red channel writes
+    COLOR_WRITES_RED => RED,
+    /// Enable green channel writes
+    COLOR_WRITES_GREEN => GREEN,
+    /// Enable blue channel writes
+    COLOR_WRITES_BLUE => BLUE,
+    /// Enable alpha channel writes
+    COLOR_WRITES_ALPHA => ALPHA,
+    /// Enable red, green, and blue channel writes
+    COLOR_WRITES_COLOR => COLOR,
+    /// Enable writes to all channels.
+    COLOR_WRITES_ALL => ALL,
 });

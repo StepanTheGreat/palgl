@@ -2,9 +2,9 @@
 
 use wgpu::util::DeviceExt;
 
-use crate::{builders::{BindGroupLayoutEntries, RenderPassBuilder, RenderPipelineConfig, VertexBufferLayouts}, object::{BufferId, ObjectStorage, RPipelineId, ShaderId, TextureId}, rwh::{DisplayHandle, WindowHandle}, values::{BlendState, CompareFunction, DepthWriteEnabled, IndexFormat}};
+use crate::{BindGroupLayoutId, BufferUsages, PipelineLayoutId, PowerPreference, SamplerId, TextureAspect, TextureFormat, TextureUsages, builders::{BindGroupLayoutEntries, RenderPassBuilder, RenderPipelineConfig, VertexBufferLayouts}, object::{BufferId, ObjectStorage, RPipelineId, ShaderId, TextureId}, rwh::{DisplayHandle, WindowHandle}, values::IndexFormat};
 
-pub struct InitContext {
+pub struct SurfaceHandles {
     pub raw_display_handle: Option<DisplayHandle>,
     pub raw_window_handle: WindowHandle
 }
@@ -15,7 +15,7 @@ pub struct PalCtxConfig {
     pub init_height: u32,
 
     pub backends: wgpu::Backends,
-    pub power_preference: wgpu::PowerPreference,
+    pub power_preference: Option<PowerPreference>,
     pub force_fallback_adapter: bool,
     pub required_features: wgpu::Features,
     pub required_limits: wgpu::Limits
@@ -28,7 +28,7 @@ impl Default for PalCtxConfig {
             init_width: 512,
 
             backends: wgpu::Backends::default(),
-            power_preference: wgpu::PowerPreference::default(),
+            power_preference: None,
             force_fallback_adapter: false,
             required_features: wgpu::Features::default(),
             required_limits: wgpu::Limits::default()
@@ -60,7 +60,7 @@ pub struct PalCtx {
 impl PalCtx {
     /// # Safety
     /// Unsafe display/window handles could be passed when initializing the context.
-    async unsafe fn new(init: InitContext, conf: &PalCtxConfig) -> Self {
+    async unsafe fn new(handles: SurfaceHandles, conf: &PalCtxConfig) -> Self {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { 
             display: None,
             backends: conf.backends,
@@ -70,12 +70,12 @@ impl PalCtx {
         });
 
         let surface = unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle { 
-            raw_display_handle: init.raw_display_handle.map(|h| *h.handle()), 
-            raw_window_handle: *init.raw_window_handle.handle()
+            raw_display_handle: handles.raw_display_handle.map(|h| *h.handle()), 
+            raw_window_handle: *handles.raw_window_handle.handle()
         })}.unwrap();
 
         let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: conf.power_preference,
+            power_preference: conf.power_preference.map(|pp| pp.into()).unwrap_or_default(),
             force_fallback_adapter: conf.force_fallback_adapter,
             compatible_surface: None,
             apply_limit_buckets: false
@@ -93,15 +93,20 @@ impl PalCtx {
 
         let command_encoder = None;
         let render_pass = None;
-
         
         let mut objects = ObjectStorage::new();
         
         let surface_conf = {
             let caps = surface.get_capabilities(&adapter);
+
+            let surface_format = caps.formats.iter()
+                .find(|f| f.is_srgb())
+                .copied()
+                .unwrap_or(caps.formats[0]);
+
             wgpu::SurfaceConfiguration {
-                usage: caps.usages,
-                format: caps.formats[0],
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format: surface_format,
                 alpha_mode: caps.alpha_modes[0],
                 width: conf.init_width,
                 height: conf.init_height,
@@ -252,26 +257,22 @@ impl PalCtx {
         } 
     }
 
-    pub(crate) fn objects(&self) -> &ObjectStorage {
-        &self.objects
-    }
-
     /// Create a new buffer from the provided size, usage and optional mapping parameter
-    pub fn new_buffer(&mut self, size: u64, usage: wgpu::BufferUsages, mapped_at_creation: bool) -> BufferId {
+    pub fn new_buffer(&mut self, size: u64, usage: BufferUsages, mapped_at_creation: bool) -> BufferId {
         self.objects.new_buffer(self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size,
-            usage,
+            usage: wgpu::BufferUsages::from_bits_truncate(usage),
             mapped_at_creation
         }))
     }
 
     /// Create a new buffer with the provided contents
-    pub fn new_buffer_data(&mut self, contents: &[u8], usage: wgpu::BufferUsages) -> BufferId {
+    pub fn new_buffer_data(&mut self, contents: &[u8], usage: BufferUsages) -> BufferId {
         self.objects.new_buffer(self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents,
-            usage
+            usage: wgpu::BufferUsages::from_bits_truncate(usage)
         }))
     }
 
@@ -285,21 +286,35 @@ impl PalCtx {
         )
     }
 
+    /// A helper utility for getting a texture view from the provided texture ID
+    /// 
+    /// Specifically exist to also find surface textures
+    pub(crate) fn get_texture_view(&self, texture: TextureId) -> Option<wgpu::TextureView> {
+        if texture == self.surface_id {
+            self.surface_texture.as_ref().map(|st| st.texture.create_view(&wgpu::TextureViewDescriptor::default()))
+        } else {
+            self.objects.get_texture_view(texture)
+        }
+    }
+
     /// Create a new texture with the provided parameters
     /// 
     /// - `size` = the dimensions of a texture (depending on a dimension it could mean different things)
     /// - `dimension` = how to interpret the size (A single 2D texture, an array of 2D textures, a cube or a 3D texture)
     /// - `mip_level_count` = how many mip layers this texture has (leave at 1 if there's none)
     /// - `sample_count` = whether the texture is multisampled (leave at 1 if not)
-    pub fn new_texture(
+    fn new_texture(
         &mut self, 
         size: wgpu::Extent3d, 
         dimension: wgpu::TextureDimension,
         mip_level_count: u32,
         sample_count: u32, 
-        format: wgpu::TextureFormat,
-        usage: wgpu::TextureUsages
+        format: TextureFormat,
+        usage: TextureUsages
     ) -> TextureId {
+        let format = format.into();
+        let usage = wgpu::TextureUsages::from_bits_truncate(usage);
+        
         self.objects.new_texture(self.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size,
@@ -318,8 +333,8 @@ impl PalCtx {
         size: (u32, u32), 
         mip_level_count: u32,
         sample_count: u32, 
-        format: wgpu::TextureFormat,
-        usage: wgpu::TextureUsages
+        format: TextureFormat,
+        usage_flags: TextureUsages
     ) -> TextureId {
         self.new_texture(
             wgpu::Extent3d{ width: size.0, height: size.1, depth_or_array_layers: 1}, 
@@ -327,7 +342,7 @@ impl PalCtx {
             mip_level_count, 
             sample_count, 
             format, 
-            usage
+            usage_flags
         )
     }
 
@@ -336,8 +351,8 @@ impl PalCtx {
         &mut self, 
         size: (u32, u32, u32),
         mip_level_count: u32, 
-        format: wgpu::TextureFormat,
-        usage: wgpu::TextureUsages
+        format: TextureFormat,
+        usage_flags: TextureUsages
     ) -> TextureId {
         self.new_texture(
             wgpu::Extent3d{ width: size.0, height: size.1, depth_or_array_layers: size.2}, 
@@ -345,7 +360,7 @@ impl PalCtx {
             mip_level_count, 
             1, 
             format, 
-            usage
+            usage_flags 
         )
     }
 
@@ -355,8 +370,8 @@ impl PalCtx {
         size: (u32, u32),
         layers: u32, 
         mip_level_count: u32, 
-        format: wgpu::TextureFormat,
-        usage: wgpu::TextureUsages
+        format: TextureFormat,
+        usage: u32
     ) -> TextureId {
         self.new_texture(
             wgpu::Extent3d{ width: size.0, height: size.1, depth_or_array_layers: layers}, 
@@ -373,31 +388,58 @@ impl PalCtx {
         self.surface_id
     }
 
+    /// Get the current surface texture format
+    pub fn get_surface_texture_format(&mut self) -> TextureFormat {
+        match self.surface_conf.format {
+            wgpu::TextureFormat::Bgra8UnormSrgb => TextureFormat::Bgra8UnormSrgb,
+            _ => TextureFormat::Bgra8Unorm,
+        }
+    }
+
     /// Create a new bind group layout
-    pub fn new_bind_group_layout(&mut self, layout: &BindGroupLayoutEntries) -> wgpu::BindGroupLayout {
-        self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    pub fn new_bind_group_layout(&mut self, layout: &BindGroupLayoutEntries) -> BindGroupLayoutId {
+        let bgl = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: layout.build()
-        })
+        });
+
+        self.objects.new_bind_group_layout(bgl)
     }
 
-    /// Create a new pipeline layout 
-    pub fn new_pipeline_layout(&mut self, layouts: &[Option<&wgpu::BindGroupLayout>]) -> wgpu::PipelineLayout {
-        self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    /// Create a new pipeline layout from the list of bind group layout IDs (which can be null)
+    pub fn new_pipeline_layout(&mut self, layouts: &[BindGroupLayoutId]) -> PipelineLayoutId {
+
+        let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(|lid|
+            self.objects.get_bind_group_layout(*lid)
+        ).collect();
+
+        self.objects.new_pipeline_layout(self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: layouts,
+            bind_group_layouts: &layouts,
             immediate_size: 0
-        })
+        }))
     }
 
-    /// Create a ne render pipeline from the provided shader, layout, vertex buffer layouts and primitive state
+    /// Create a ne render pipeline from the provided shader, layout, vertex buffer layouts and primitive state.
+    /// 
+    /// Fails if the texture ID is invalid
     pub fn new_render_pipeline(
         &mut self, 
-        shader: &wgpu::ShaderModule, 
-        layout: &wgpu::PipelineLayout,
+        shader: ShaderId, 
+        pipeline_layout: PipelineLayoutId,
         vertex_buffer_layouts: &VertexBufferLayouts,
         pipeline_config: &RenderPipelineConfig
     ) -> RPipelineId {
+        let shader = match self.objects.get_shader(shader) {
+            Some(shader) => shader,
+            None => return RPipelineId::null()
+        };
+
+        let pipeline_layout = match self.objects.get_pipeline_layout(pipeline_layout) {
+            Some(pipeline_layout) => pipeline_layout,
+            None => return RPipelineId::null()
+        };
+        
         let fragment = if !pipeline_config.color_targets.is_empty() {
             Some(wgpu::FragmentState {
                 module: shader,
@@ -409,9 +451,9 @@ impl PalCtx {
             None
         };
 
-        self.objects.new_rpipeline(self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let rpipeline = self.objects.new_rpipeline(self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: None,
-            layout: Some(layout),
+            layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
                 module: shader,
                 entry_point: None,
@@ -425,7 +467,37 @@ impl PalCtx {
 
             cache: None,
             multiview_mask: None
-        }))
+        }));
+
+        rpipeline
+    }
+
+    pub fn free_buffer(&mut self, buffer: BufferId) {
+        self.objects.free_buffer(buffer);
+    }
+
+    pub fn free_texture(&mut self, texture: TextureId) {
+        self.objects.free_texture(texture);
+    }
+
+    pub fn free_sampler(&mut self, sampler: SamplerId) {
+        self.objects.free_sampler(sampler);
+    }
+
+    pub fn free_shader(&mut self, shader: ShaderId) {
+        self.objects.free_shader(shader);
+    }
+
+    pub fn free_rpipeline(&mut self, pipeline: RPipelineId) {
+        self.objects.free_rpipeline(pipeline);
+    }
+
+    pub fn free_pipeline_layout(&mut self, pipeline_layout: PipelineLayoutId) {
+        self.objects.free_pipeline_layout(pipeline_layout);
+    }
+
+    pub fn free_bind_group_layout(&mut self, bind_group_layout: BindGroupLayoutId) {
+        self.objects.free_bind_group_layout(bind_group_layout);
     }
 
     /// Write to a provided buffer with the provided offset
@@ -450,16 +522,16 @@ impl PalCtx {
         texture: TextureId, 
         data: &[u8], 
         mip_level: Option<u32>,
-        aspect: Option<wgpu::TextureAspect>,
-        origin: wgpu::Origin3d,
-        size: wgpu::Extent3d,
+        aspect: Option<TextureAspect>,
+        origin: (u32, u32, u32),
+        size: (u32, u32, u32),
     ) {
         let texture = match self.objects.get_texture(texture) { 
             Some(t) => t,
             None => return
         };
 
-        let aspect = aspect.unwrap_or(wgpu::TextureAspect::All);
+        let aspect = aspect.map(|a| a.into()).unwrap_or(wgpu::TextureAspect::All);
         let mip_level = mip_level.unwrap_or(0);
 
         // To some textures we cannot write, or, the aspect is simply wrong
@@ -471,7 +543,7 @@ impl PalCtx {
             wgpu::TexelCopyTextureInfo {
                 texture,
                 mip_level,
-                origin,
+                origin: wgpu::Origin3d { x: origin.0, y: origin.1, z: origin.2 },
                 aspect
             }, 
             data, 
@@ -480,7 +552,7 @@ impl PalCtx {
                 bytes_per_row: Some(texture.width().div_ceil(block_width) * block_bytes),
                 rows_per_image: Some(texture.height().div_ceil(block_height))
             }, 
-            size
+            wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: size.2 }
         );
     }
 
@@ -490,14 +562,14 @@ impl PalCtx {
         texture: TextureId, 
         data: &[u8], 
         mip_level: Option<u32>,
-        aspect: Option<wgpu::TextureAspect>,
+        aspect: Option<TextureAspect>,
     ) {
         let size = match self.objects.get_texture(texture) {
             Some(texture) => texture.size(),
             None => return
         };
 
-        self.write_texture(texture, data, mip_level, aspect, wgpu::Origin3d::ZERO, size);
+        self.write_texture(texture, data, mip_level, aspect, (0, 0, 0), (size.width, size.height, size.depth_or_array_layers));
     }
 
     /// Begin a new render pass
@@ -516,6 +588,62 @@ impl PalCtx {
         if let Some(rpass) = rpass {
             self.set_render_pass(rpass);
         }
+    }
+
+    pub fn set_pipeline(&mut self, pipeline: RPipelineId) {
+        let pipeline = self.objects.get_rpipeline(pipeline);
+
+        if let (Some(rpass), Some(pipeline)) = (self.render_pass.as_mut(), pipeline) {
+            rpass.set_pipeline(pipeline);
+        }      
+    }
+
+    pub fn set_index_buffer(&mut self, buffer: BufferId, index_format: IndexFormat) {
+        let buffer = self.objects.get_buffer(buffer);
+
+        if let (Some(rpass), Some(buffer)) = (self.render_pass.as_mut(), buffer) {
+            rpass.set_index_buffer(buffer.slice(..), index_format.into());
+        }      
+    }
+
+    pub fn set_vertex_buffer(&mut self, slot: u32, buffer: BufferId) {
+        let buffer = self.objects.get_buffer(buffer);
+
+        if let (Some(rpass), Some(buffer)) = (self.render_pass.as_mut(), buffer) {
+            rpass.set_vertex_buffer(slot, buffer.slice(..));
+        }      
+    }
+
+    pub fn set_scissor_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        if let Some(rpass) = self.render_pass.as_mut() {
+            rpass.set_scissor_rect(x, y, w, h);
+        } 
+    }
+
+    pub fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
+        if let Some(rpass) = self.render_pass.as_mut() {
+            rpass.set_viewport(x, y, w, h, min_depth, max_depth);
+        } 
+    }
+
+    pub fn set_stencil_reference(&mut self, reference: u32) {
+        if let Some(rpass) = self.render_pass.as_mut() {
+            rpass.set_stencil_reference(reference);
+        } 
+    }
+
+    /// Draw without an index buffer
+    pub fn draw(&mut self, vertex_ind: u32, vertices: u32, instance_ind: u32, instances: u32) {
+        if let Some(rpass) = self.render_pass.as_mut() {
+            rpass.draw(vertex_ind..(vertex_ind+vertices), instance_ind..(instance_ind+instances));
+        } 
+    } 
+
+    /// Draw using an index buffer
+    pub fn draw_indexed(&mut self, indice_ind: u32, indices: u32, base_vertex: i32, instance_ind: u32, instances: u32) {
+        if let Some(rpass) = self.render_pass.as_mut() {
+            rpass.draw_indexed(indice_ind..(indice_ind+indices), base_vertex, instance_ind..(instance_ind+instances));
+        } 
     }
 
     /// End and submit the current render pass (if one existed)
@@ -551,6 +679,6 @@ impl Drop for PalCtx {
 /// 
 /// # Safety
 /// This constructor is insafe because of arbitrary window/display handles handed to that context. 
-pub unsafe fn new_palgl_ctx(init: InitContext, conf: &PalCtxConfig) -> PalCtx {
-    unsafe { pollster::block_on(PalCtx::new(init, conf)) }
+pub unsafe fn new_palgl_ctx(handles: SurfaceHandles, conf: &PalCtxConfig) -> PalCtx {
+    unsafe { pollster::block_on(PalCtx::new(handles, conf)) }
 }

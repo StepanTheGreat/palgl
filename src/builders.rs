@@ -1,13 +1,13 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
-use crate::{ctx::PalCtx, object::TextureId, values::{BlendState, BufferBindingType, CompareFunction, DepthWriteEnabled, IndexFormat, StoreOp, TextureSampleType}};
+use crate::{BufferId, ColorWrites, FrontFace, ObjectId, PolygonMode, PrimitiveTopology, SamplerBindingType, SamplerId, ShaderStages, StencilOperation, TextureFormat, TextureSampleType, TextureViewDimension, VertexFormat, VertexStepMode, ctx::PalCtx, object::TextureId, values::{BlendState, BufferBindingType, CompareFunction, DepthWriteEnabled, IndexFormat, StoreOp}};
 
 #[derive(Default, Debug)]
 pub struct RenderPipelineConfig {
-    pub color_targets: Vec<Option<wgpu::ColorTargetState>>,
-    pub primitive: wgpu::PrimitiveState,
-    pub depth_stencil: Option<wgpu::DepthStencilState>,
-    pub multisample: wgpu::MultisampleState
+    pub(crate) color_targets: Vec<Option<wgpu::ColorTargetState>>,
+    pub(crate) primitive: wgpu::PrimitiveState,
+    pub(crate) depth_stencil: Option<wgpu::DepthStencilState>,
+    pub(crate) multisample: wgpu::MultisampleState
 }
 
 impl RenderPipelineConfig {
@@ -25,11 +25,11 @@ impl RenderPipelineConfig {
     }
 
     /// Push a color target to use in fragment state
-    pub fn push_color_target(&mut self, format: wgpu::TextureFormat, blend: Option<BlendState>, write_mask: wgpu::ColorWrites) {
+    pub fn push_color_target(&mut self, format: TextureFormat, blend: Option<BlendState>, write_mask: ColorWrites) {
         self.color_targets.push(Some(wgpu::ColorTargetState {
-            format,
+            format: format.into(),
             blend: blend.map(|b| b.into()),
-            write_mask
+            write_mask: wgpu::ColorWrites::from_bits_truncate(write_mask)
         }));
     }
 
@@ -41,19 +41,19 @@ impl RenderPipelineConfig {
     /// 
     pub fn set_depth_stencil_state(
         &mut self, 
-        format: wgpu::TextureFormat,
+        format: TextureFormat,
         depth_write_enabled: Option<DepthWriteEnabled>, 
         depth_compare: Option<CompareFunction>
     ) {
         match self.depth_stencil.as_mut() {
             Some(depth_state) => {
-                depth_state.format = format;
+                depth_state.format = format.into();
                 depth_state.depth_write_enabled = depth_write_enabled.map(|b| b.into());
                 depth_state.depth_compare = depth_compare.map(|b| b.into());
             },
             None => {
                 self.depth_stencil = Some(wgpu::DepthStencilState {
-                    format,
+                    format: format.into(),
                     depth_write_enabled: depth_write_enabled.map(|b| b.into()),
                     depth_compare: depth_compare.map(|b| b.into()),
                     bias: wgpu::DepthBiasState::default(),
@@ -75,18 +75,18 @@ impl RenderPipelineConfig {
     pub fn set_depth_state_stencil_face(
         &mut self, 
         front_face: bool, 
-        compare: wgpu::CompareFunction, 
-        fail_op: wgpu::StencilOperation,
-        depth_fail_op: wgpu::StencilOperation,
-        pass_op: wgpu::StencilOperation
+        compare: CompareFunction, 
+        fail_op: StencilOperation,
+        depth_fail_op: StencilOperation,
+        pass_op: StencilOperation
     ) {
         if let Some(depth_state) = self.depth_stencil.as_mut() {
             
             let face_state = wgpu::StencilFaceState {
-                compare,
-                fail_op,
-                depth_fail_op,
-                pass_op
+                compare: compare.into(),
+                fail_op: fail_op.into(),
+                depth_fail_op: depth_fail_op.into(),
+                pass_op: pass_op.into()
             };
 
             if front_face {
@@ -100,14 +100,14 @@ impl RenderPipelineConfig {
     /// Configure primitive state
     pub fn set_primitive_state(
         &mut self, 
-        topology: wgpu::PrimitiveTopology,
-        front_face: wgpu::FrontFace,
-        polygon_mode: wgpu::PolygonMode,
+        topology: PrimitiveTopology,
+        front_face: FrontFace,
+        polygon_mode: PolygonMode,
         strip_index_format: Option<IndexFormat>
     ) {
-        self.primitive.front_face = front_face;
-        self.primitive.topology = topology;
-        self.primitive.polygon_mode = polygon_mode;
+        self.primitive.front_face = front_face.into();
+        self.primitive.topology = topology.into();
+        self.primitive.polygon_mode = polygon_mode.into();
         self.primitive.strip_index_format = strip_index_format.map(|b| b.into());
     }
 
@@ -129,7 +129,7 @@ impl RenderPipelineConfig {
     }
 }
 
-pub struct VertexBufferLayoutBuilder {
+struct VertexBufferLayoutBuilder {
     array_stride: u64,
     step_mode: wgpu::VertexStepMode,
     attributes_start: usize,
@@ -153,27 +153,29 @@ impl VertexBufferLayoutBuilder {
 /// 
 /// ## Usage:
 /// ```
+/// use palgl::{VertexBufferLayouts, VertexFormat, VertexStepMode};
+/// 
 /// let mut vblb = VertexBufferLayouts::new();
 /// 
 /// // Imagine that we would like to encode this layout:
 /// // [position: float16x2][color: uint8x4]
 /// 
 /// // Push a new vertex buffer with a total stride of 8
-/// vblb.push_slot_vertex_buffer(8, wgpu::VertexStepMode::Vertex);
+/// vblb.push_slot_vertex_buffer(8, VertexStepMode::Vertex);
 /// 
 /// // Add our positional vector of 2 16bit floats (right at the start)  
-/// vblv.push_vertex_attribute(wgpu::VertexFormat::Float16x2, 0, 0);
+/// vblb.push_vertex_attribute(VertexFormat::Float16x2, 0, 0);
 /// 
 /// // Add our color vector of 4 normalized uints (after the position)
-/// vblv.push_vertex_attribute(wgpu::VertexFormat::Uint8x4, 4, 1);
+/// vblb.push_vertex_attribute(VertexFormat::Uint8x4, 4, 1);
 /// 
 /// // Vertex attributes are pushed onto the last buffer added to the builder
 /// 
 /// // Currently we have only one buffer
-/// assert_eq(vblb.buffers(), 1);
+/// assert_eq!(vblb.buffers(), 1);
 /// 
 /// // With two attributes
-/// assert_eq(vblb.attributes_of(0), 2); 
+/// assert_eq!(vblb.attributes_of(0), 2); 
 /// 
 /// ```
 pub struct VertexBufferLayouts {
@@ -190,8 +192,8 @@ impl VertexBufferLayouts {
     }
 
     /// Push a vertex buffer layout slot
-    pub fn push_slot_vertex_buffer(&mut self, array_stride: u64, step_mode: wgpu::VertexStepMode) {
-        self.buffers.push(Some(VertexBufferLayoutBuilder::new(self.attributes.len(), array_stride, step_mode)));
+    pub fn push_slot_vertex_buffer(&mut self, array_stride: u64, step_mode: VertexStepMode) {
+        self.buffers.push(Some(VertexBufferLayoutBuilder::new(self.attributes.len(), array_stride, step_mode.into())));
     }
 
     /// Push an empty buffer slot. Some slots can be empty to allow shader reuse. 
@@ -215,10 +217,10 @@ impl VertexBufferLayouts {
     /// Push a vertex attribute onto the last buffer. 
     /// 
     /// Doesn't do anything if there are no buffers or the last buffer is void.
-    pub fn push_vertex_attribute(&mut self, format: wgpu::VertexFormat, offset: u64, shader_location: u32) {
+    pub fn push_vertex_attribute(&mut self, format: VertexFormat, offset: u64, shader_location: u32) {
         if let Some(Some(buffer)) = self.buffers.last_mut() {
             self.attributes.push(wgpu::VertexAttribute {
-                format,
+                format: format.into(),
                 offset,
                 shader_location
             });
@@ -266,21 +268,21 @@ impl BindGroupLayoutEntries {
     /// Push a new layout with the currently selected binding type. Resets the internal binding type. 
     /// 
     /// Doesn't do anything if the binding type wasn't set. 
-    pub fn push_layout(&mut self, binding: u32, visibility: wgpu::ShaderStages, count: u32) {
+    pub fn push_layout(&mut self, binding: u32, visibility: ShaderStages, count: u32) {
         if let Some(ty) = self.binding_ty.take() {
             self.layouts.push(wgpu::BindGroupLayoutEntry {
                 binding,
-                visibility,
+                visibility: wgpu::ShaderStages::from_bits_truncate(visibility),
                 count: NonZeroU32::new(count),
                 ty
             });
         }
     }
 
-    pub fn set_binding_type_texture(&mut self, sample_type: TextureSampleType, view_dimension: wgpu::TextureViewDimension, multisampled: bool) {
+    pub fn set_binding_type_texture(&mut self, sample_type: TextureSampleType, view_dimension: TextureViewDimension, multisampled: bool) {
         self.binding_ty = Some(wgpu::BindingType::Texture { 
             sample_type: sample_type.into(), 
-            view_dimension,
+            view_dimension: view_dimension.into(),
             multisampled
         });
     }
@@ -293,25 +295,8 @@ impl BindGroupLayoutEntries {
         });
     }
 
-    pub fn set_binding_type_storage_texture(
-        &mut self, 
-        access: wgpu::StorageTextureAccess, 
-        format: wgpu::TextureFormat, 
-        view_dimension: wgpu::TextureViewDimension
-    ) {
-        self.binding_ty = Some(wgpu::BindingType::StorageTexture { 
-            access, 
-            format, 
-            view_dimension
-        })
-    }
-
-    pub fn set_binding_type_external_texture(&mut self) {
-        self.binding_ty = Some(wgpu::BindingType::ExternalTexture);
-    }
-
-    pub fn set_binding_type_sampler(&mut self, ty: wgpu::SamplerBindingType) {
-        self.binding_ty = Some(wgpu::BindingType::Sampler(ty));
+    pub fn set_binding_type_sampler(&mut self, ty: SamplerBindingType) {
+        self.binding_ty = Some(wgpu::BindingType::Sampler(ty.into()));
     }
 
     pub fn layouts(&self) -> usize {
@@ -396,7 +381,7 @@ impl RenderPassBuilder {
 
     /// Add a resolve target for the next multisampled color target
     pub fn set_color_resolve_target(&mut self, ctx: &PalCtx, texture: TextureId) {
-        if let Some(view) = ctx.objects().get_texture_view(texture) {
+        if let Some(view) = ctx.get_texture_view(texture) {
             self.color_resolve_target = Some(view);
         }
     }
@@ -404,7 +389,7 @@ impl RenderPassBuilder {
     /// Push a color attachment with the selected color operation and resolve target
     pub fn push_color_attachment(&mut self, ctx: &PalCtx, view: TextureId) {    
         
-        if let Some(view) = ctx.objects().get_texture_view(view) {
+        if let Some(view) = ctx.get_texture_view(view) {
             self.color_attachments.push(Some(ColorAttachmentEntry {
                 view,
                 ops: self.color_ops.take().unwrap_or_default(),
@@ -426,7 +411,7 @@ impl RenderPassBuilder {
     }
 
     pub fn set_depth_stencil_attachment(&mut self, ctx: &PalCtx, view: TextureId) {
-        if let Some(view) = ctx.objects().get_texture_view(view) {
+        if let Some(view) = ctx.get_texture_view(view) {
             self.depth_attachment = Some(DepthAttachment {
                 view: view,
                 depth_ops: self.depth_ops,
@@ -490,5 +475,38 @@ impl RenderPassBuilder {
             depth_stencil_attachment: depth_attachment,
             ..Default::default()
         })
+    }
+}
+
+/// A bind group builder used to construct bind groups 
+pub struct BindGroupBuilder {
+    resources: Vec<ObjectId>
+}
+
+impl BindGroupBuilder {
+    pub fn new() -> Self {
+        Self {
+            resources: Vec::new()
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.resources.len()
+    }
+
+    pub fn push_buffer(&mut self, buffer: BufferId) {
+        self.resources.push(buffer.id());
+    }
+
+    pub fn push_texture(&mut self, texture: TextureId) {
+        self.resources.push(texture.id());
+    }
+
+    pub fn push_sampler(&mut self, sampler: SamplerId) {
+        self.resources.push(sampler.id());
+    }
+
+    pub fn clear(&mut self) {
+        self.resources.clear();
     }
 }

@@ -12,3 +12,4 @@ wgpu = "30.0.2"
 
 [dev-dependencies]
 winit = "0.30.13"
+bytemuck = "1.25.2"
