@@ -1,8 +1,10 @@
 //! Everything related to the global context - initialisation and everything
 
+use std::num::NonZeroU64;
+
 use wgpu::util::DeviceExt;
 
-use crate::{BindGroupLayoutId, BufferUsages, PipelineLayoutId, PowerPreference, SamplerId, TextureAspect, TextureFormat, TextureUsages, builders::{BindGroupLayoutEntries, RenderPassBuilder, RenderPipelineConfig, VertexBufferLayouts}, object::{BufferId, ObjectStorage, RPipelineId, ShaderId, TextureId}, rwh::{DisplayHandle, WindowHandle}, values::IndexFormat};
+use crate::{AddressMode, BindGroupBuilder, BindGroupLayoutId, BufferUsages, FilterMode, MipmapFilterMode, PipelineLayoutId, PowerPreference, SamplerId, Texture, TextureAspect, TextureFormat, TextureUsages, builders::{BindGroupLayoutBuilder, RenderPassBuilder, RenderPipelineConfig, VertexBufferLayout}, object::{BufferId, ObjectStorage, RPipelineId, ShaderId, TextureId}, rwh::{DisplayHandle, WindowHandle}, values::IndexFormat};
 
 pub struct SurfaceHandles {
     pub raw_display_handle: Option<DisplayHandle>,
@@ -38,15 +40,16 @@ impl Default for PalCtxConfig {
 
 /// A graphics context with all the neccessary graphics state
 pub struct PalCtx {
-    surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
-
+    instance: wgpu::Instance,
+    
     objects: ObjectStorage,
     
+    surface: Option<wgpu::Surface<'static>>,
     /// A permanent surface ID that's mapped to a texture ID. This allows the user to retrieve the current surface as a texture object. 
     surface_id: TextureId,
-    surface_texture: Option<wgpu::SurfaceTexture>,
+    surface_texture: Option<(wgpu::SurfaceTexture, wgpu::TextureView)>,
     surface_conf: wgpu::SurfaceConfiguration,
     new_surface_conf: Option<wgpu::SurfaceConfiguration>,
 
@@ -124,6 +127,7 @@ impl PalCtx {
         let new_surface_conf = None;
 
         let mut this = Self {
+            instance,
             surface,
             device,
             queue,
@@ -185,10 +189,13 @@ impl PalCtx {
                     // A simple trick to make sure that we do reconfigure our surface at the end of the frame
                     self.new_surface_conf = Some(self.surface_conf.clone());
 
-                    self.surface_texture = Some(surf);
+                    let view = surf.texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+                    self.surface_texture = Some((surf, view));
                 },
                 wgpu::CurrentSurfaceTexture::Success(surf) => {
-                    self.surface_texture = Some(surf)
+                    let view = surf.texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    self.surface_texture = Some((surf, view))
                 },
             }
         }
@@ -212,12 +219,40 @@ impl PalCtx {
         self.grab_next_surface();
     }
 
-    /// Request to resize the surface at the end of the frame
-    pub fn resize_surface(&mut self, width: u32, height: u32) {
-        let surface_conf = self.new_surface_conf.get_or_insert(self.surface_conf.clone());
+    /// Recreate the surface with new handles. Relevant for platforms like android.
+    pub unsafe fn create_surface(&mut self, handles: SurfaceHandles) {
+        self.destroy_surface();
+        
+        self.surface_texture = None;
+        self.surface = None;
 
+        self.surface = Some(unsafe { self.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle { 
+            raw_display_handle: handles.raw_display_handle.map(|h| *h.handle()), 
+            raw_window_handle: *handles.raw_window_handle.handle()
+        })}.unwrap());
+
+        // Queue surface configuration for our new surface 
+        self.new_surface_conf = Some(self.surface_conf.clone());
+    }
+
+    /// Destroy the current surface. Relevant for platforms like android.
+    pub fn destroy_surface(&mut self) {
+        self.drop_render_pass();
+        self.drop_command_encoder();
+        
+        self.surface_texture = None;
+        self.surface = None;
+    }
+
+    /// Resize the surface
+    pub fn resize_surface(&mut self, width: u32, height: u32) {
+        let mut surface_conf = self.surface_conf.clone();
         surface_conf.width = width;
         surface_conf.height = height;
+
+        self.new_surface_conf = Some(surface_conf);
+
+        self.update_and_grab_surface();
     }
 
     /// Put a render pass
@@ -227,6 +262,10 @@ impl PalCtx {
 
     fn drop_render_pass(&mut self) {
         let _ = self.render_pass.take();
+    }
+
+    fn drop_command_encoder(&mut self) {
+        let _ = self.command_encoder.take();
     }
 
     /// Get a command encoder to write commands to (will lazily create one if one doesn't exist)
@@ -264,7 +303,7 @@ impl PalCtx {
             size,
             usage: wgpu::BufferUsages::from_bits_truncate(usage),
             mapped_at_creation
-        }))
+        }).into())
     }
 
     /// Create a new buffer with the provided contents
@@ -273,7 +312,20 @@ impl PalCtx {
             label: None,
             contents,
             usage: wgpu::BufferUsages::from_bits_truncate(usage)
-        }))
+        }).into())
+    }
+
+    /// Create a new buffer slice from an existing buffer. This can fail if the slice is invalid or the buffer handle. 
+    pub fn new_buffer_slice(&mut self, buffer: BufferId, index: u64, size: Option<NonZeroU64>) -> Option<BufferId> {
+        match self.objects.get_buffer(buffer).cloned() {
+            Some(buffer) => {
+                Some(
+                    self.objects.new_buffer(buffer.slice(index, size)?)
+                )
+            },
+            None => None
+        }
+
     }
 
     /// Create a new shader module
@@ -291,10 +343,14 @@ impl PalCtx {
     /// Specifically exist to also find surface textures
     pub(crate) fn get_texture_view(&self, texture: TextureId) -> Option<wgpu::TextureView> {
         if texture == self.surface_id {
-            self.surface_texture.as_ref().map(|st| st.texture.create_view(&wgpu::TextureViewDescriptor::default()))
+            self.surface_texture.as_ref().map(|(_, view)| view.clone())
         } else {
             self.objects.get_texture_view(texture)
         }
+    }
+
+    pub(crate) fn objects(&self) -> &ObjectStorage {
+        &self.objects
     }
 
     /// Create a new texture with the provided parameters
@@ -307,32 +363,32 @@ impl PalCtx {
         &mut self, 
         size: wgpu::Extent3d, 
         dimension: wgpu::TextureDimension,
-        mip_level_count: u32,
-        sample_count: u32, 
+        mip_level_count: Option<u32>,
+        sample_count: Option<u32>, 
         format: TextureFormat,
         usage: TextureUsages
     ) -> TextureId {
         let format = format.into();
         let usage = wgpu::TextureUsages::from_bits_truncate(usage);
         
-        self.objects.new_texture(self.device.create_texture(&wgpu::TextureDescriptor {
+        self.objects.new_texture(Texture::new(self.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size,
-            mip_level_count,
-            sample_count,
+            mip_level_count: mip_level_count.unwrap_or(1),
+            sample_count: sample_count.unwrap_or(1),
             dimension,
             format,
             usage,
             view_formats: &[format]
-        }))
+        })))
     }
 
     /// A simplified version of [PalCtx::new_texture] for 2D textures
     pub fn new_texture2d(
         &mut self, 
         size: (u32, u32), 
-        mip_level_count: u32,
-        sample_count: u32, 
+        mip_level_count: Option<u32>,
+        sample_count: Option<u32>, 
         format: TextureFormat,
         usage_flags: TextureUsages
     ) -> TextureId {
@@ -350,7 +406,7 @@ impl PalCtx {
     pub fn new_texture3d(
         &mut self, 
         size: (u32, u32, u32),
-        mip_level_count: u32, 
+        mip_level_count: Option<u32>, 
         format: TextureFormat,
         usage_flags: TextureUsages
     ) -> TextureId {
@@ -358,7 +414,7 @@ impl PalCtx {
             wgpu::Extent3d{ width: size.0, height: size.1, depth_or_array_layers: size.2}, 
             wgpu::TextureDimension::D3, 
             mip_level_count, 
-            1, 
+            None, 
             format, 
             usage_flags 
         )
@@ -369,7 +425,7 @@ impl PalCtx {
         &mut self, 
         size: (u32, u32),
         layers: u32, 
-        mip_level_count: u32, 
+        mip_level_count: Option<u32>, 
         format: TextureFormat,
         usage: u32
     ) -> TextureId {
@@ -377,7 +433,7 @@ impl PalCtx {
             wgpu::Extent3d{ width: size.0, height: size.1, depth_or_array_layers: layers}, 
             wgpu::TextureDimension::D2, 
             mip_level_count, 
-            1, 
+            None, 
             format, 
             usage
         )
@@ -396,8 +452,26 @@ impl PalCtx {
         }
     }
 
+    pub fn new_sampler_simple(&mut self, address_mode: AddressMode, filter: FilterMode, mipmap_filter: MipmapFilterMode) -> SamplerId {
+        let address_mode = address_mode.into();
+        let filter = filter.into();
+        let mipmap_filter = mipmap_filter.into();
+
+        self.objects.new_sampler(self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: None,
+            address_mode_u: address_mode,
+            address_mode_v: address_mode,
+            address_mode_w: address_mode,
+
+            mag_filter: filter,
+            min_filter: filter,
+            mipmap_filter,
+            ..Default::default()
+        }))
+    }
+
     /// Create a new bind group layout
-    pub fn new_bind_group_layout(&mut self, layout: &BindGroupLayoutEntries) -> BindGroupLayoutId {
+    pub fn new_bind_group_layout(&mut self, layout: &BindGroupLayoutBuilder) -> BindGroupLayoutId {
         let bgl = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: layout.build()
@@ -427,17 +501,17 @@ impl PalCtx {
         &mut self, 
         shader: ShaderId, 
         pipeline_layout: PipelineLayoutId,
-        vertex_buffer_layouts: &VertexBufferLayouts,
+        vertex_buffer_layout: &VertexBufferLayout,
         pipeline_config: &RenderPipelineConfig
-    ) -> RPipelineId {
+    ) -> Option<RPipelineId> {
         let shader = match self.objects.get_shader(shader) {
             Some(shader) => shader,
-            None => return RPipelineId::null()
+            None => return None
         };
 
         let pipeline_layout = match self.objects.get_pipeline_layout(pipeline_layout) {
             Some(pipeline_layout) => pipeline_layout,
-            None => return RPipelineId::null()
+            None => return None
         };
         
         let fragment = if !pipeline_config.color_targets.is_empty() {
@@ -458,7 +532,7 @@ impl PalCtx {
                 module: shader,
                 entry_point: None,
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &vertex_buffer_layouts.build()
+                buffers: &vertex_buffer_layout.build()
             },
             fragment,
             primitive: pipeline_config.primitive,
@@ -469,7 +543,7 @@ impl PalCtx {
             multiview_mask: None
         }));
 
-        rpipeline
+        Some(rpipeline)
     }
 
     pub fn free_buffer(&mut self, buffer: BufferId) {
@@ -507,7 +581,7 @@ impl PalCtx {
             None => return
         };
 
-        self.queue.write_buffer(buffer, offset, data);
+        self.queue.write_buffer(&buffer.buffer, buffer.offset+offset, data);
     }
 
     /// Write tot he provided texture.
@@ -535,13 +609,13 @@ impl PalCtx {
         let mip_level = mip_level.unwrap_or(0);
 
         // To some textures we cannot write, or, the aspect is simply wrong
-        let block_bytes = if let Some(s) = texture.format().block_copy_size(Some(aspect)) { s } else { return };
+        let block_bytes = if let Some(s) = texture.texture.format().block_copy_size(Some(aspect)) { s } else { return };
 
-        let (block_width, block_height) = texture.format().block_dimensions();
+        let (block_width, block_height) = texture.texture.format().block_dimensions();
 
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture,
+                texture: &texture.texture,
                 mip_level,
                 origin: wgpu::Origin3d { x: origin.0, y: origin.1, z: origin.2 },
                 aspect
@@ -549,8 +623,8 @@ impl PalCtx {
             data, 
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(texture.width().div_ceil(block_width) * block_bytes),
-                rows_per_image: Some(texture.height().div_ceil(block_height))
+                bytes_per_row: Some(texture.texture.width().div_ceil(block_width) * block_bytes),
+                rows_per_image: Some(texture.texture.height().div_ceil(block_height))
             }, 
             wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: size.2 }
         );
@@ -565,7 +639,7 @@ impl PalCtx {
         aspect: Option<TextureAspect>,
     ) {
         let size = match self.objects.get_texture(texture) {
-            Some(texture) => texture.size(),
+            Some(texture) => texture.texture.size(),
             None => return
         };
 
@@ -575,7 +649,7 @@ impl PalCtx {
     /// Begin a new render pass
     /// 
     /// It's important that render pass 
-    pub fn begin_render_pass(&mut self, rpass_builder: &mut RenderPassBuilder) {
+    pub fn rpass_begin(&mut self, rpass_builder: &mut RenderPassBuilder) {
         // Make sure that we first drop our existing render pass if one existed
         self.drop_render_pass();
 
@@ -590,7 +664,34 @@ impl PalCtx {
         }
     }
 
-    pub fn set_pipeline(&mut self, pipeline: RPipelineId) {
+    /// Set bind group to the current slot from the provided layout
+    pub fn rpass_set_bind_group(&mut self, index: u32, layout: BindGroupLayoutId, bind_group_builder: &mut BindGroupBuilder) {
+        let layout = self.objects.get_bind_group_layout(layout).cloned();
+
+        if let (Some(rpass), Some(layout)) = (self.render_pass.as_mut(), layout) {
+            
+            // Either get an existing bind group, or create it manually
+            let bg = match self.objects.get_bind_group(bind_group_builder.object_entries()) {
+                Some(bg) => bg,
+                None => {
+                    let bg = bind_group_builder.make_bind_group(&self.device, &layout);
+                    self.objects.make_bind_group(bind_group_builder.object_entries(), bg.clone())
+                }
+            };
+            
+            rpass.set_bind_group(index, Some(&bg), bind_group_builder.dynamic_offsets());
+        }
+    }
+
+    /// Similar to `rpass_set_bind_group`, but push an empty slot 
+    pub fn rpass_set_bind_group_void(&mut self, index: u32) {
+        if let Some(rpass) = self.render_pass.as_mut() {
+            rpass.set_bind_group(index, None, &[]);
+        }
+    }
+
+
+    pub fn rpass_set_pipeline(&mut self, pipeline: RPipelineId) {
         let pipeline = self.objects.get_rpipeline(pipeline);
 
         if let (Some(rpass), Some(pipeline)) = (self.render_pass.as_mut(), pipeline) {
@@ -598,56 +699,56 @@ impl PalCtx {
         }      
     }
 
-    pub fn set_index_buffer(&mut self, buffer: BufferId, index_format: IndexFormat) {
+    pub fn rpass_set_index_buffer(&mut self, buffer: BufferId, index_format: IndexFormat) {
         let buffer = self.objects.get_buffer(buffer);
 
         if let (Some(rpass), Some(buffer)) = (self.render_pass.as_mut(), buffer) {
-            rpass.set_index_buffer(buffer.slice(..), index_format.into());
+            rpass.set_index_buffer(buffer.to_slice(), index_format.into());
         }      
     }
 
-    pub fn set_vertex_buffer(&mut self, slot: u32, buffer: BufferId) {
+    pub fn rpass_set_vertex_buffer(&mut self, slot: u32, buffer: BufferId) {
         let buffer = self.objects.get_buffer(buffer);
 
         if let (Some(rpass), Some(buffer)) = (self.render_pass.as_mut(), buffer) {
-            rpass.set_vertex_buffer(slot, buffer.slice(..));
-        }      
+            rpass.set_vertex_buffer(slot, buffer.to_slice());
+        }
     }
 
-    pub fn set_scissor_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
+    pub fn rpass_set_scissor_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
         if let Some(rpass) = self.render_pass.as_mut() {
             rpass.set_scissor_rect(x, y, w, h);
         } 
     }
 
-    pub fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
+    pub fn rpass_set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
         if let Some(rpass) = self.render_pass.as_mut() {
             rpass.set_viewport(x, y, w, h, min_depth, max_depth);
         } 
     }
 
-    pub fn set_stencil_reference(&mut self, reference: u32) {
+    pub fn rpass_set_stencil_reference(&mut self, reference: u32) {
         if let Some(rpass) = self.render_pass.as_mut() {
             rpass.set_stencil_reference(reference);
         } 
     }
 
     /// Draw without an index buffer
-    pub fn draw(&mut self, vertex_ind: u32, vertices: u32, instance_ind: u32, instances: u32) {
+    pub fn rpass_draw(&mut self, vertex_ind: u32, vertices: u32, instance_ind: u32, instances: u32) {
         if let Some(rpass) = self.render_pass.as_mut() {
             rpass.draw(vertex_ind..(vertex_ind+vertices), instance_ind..(instance_ind+instances));
         } 
     } 
 
     /// Draw using an index buffer
-    pub fn draw_indexed(&mut self, indice_ind: u32, indices: u32, base_vertex: i32, instance_ind: u32, instances: u32) {
+    pub fn rpass_draw_indexed(&mut self, indice_ind: u32, indices: u32, base_vertex: i32, instance_ind: u32, instances: u32) {
         if let Some(rpass) = self.render_pass.as_mut() {
             rpass.draw_indexed(indice_ind..(indice_ind+indices), base_vertex, instance_ind..(instance_ind+instances));
         } 
     }
 
     /// End and submit the current render pass (if one existed)
-    pub fn end_render_pass(&mut self) {
+    pub fn rpass_end(&mut self) {
         self.drop_render_pass();
     }
 
@@ -655,7 +756,7 @@ impl PalCtx {
     pub fn commit_frame(&mut self) {
         self.submit_commands();
         
-        if let Some(surf) = self.surface_texture.take() {
+        if let Some((surf, _)) = self.surface_texture.take() {
             self.queue.present(surf);
         }
         

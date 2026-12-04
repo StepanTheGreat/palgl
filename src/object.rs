@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, VecDeque}, hash::{DefaultHasher, Hash, Hasher}};
+use std::{collections::{HashMap, VecDeque}, hash::{DefaultHasher, Hash, Hasher}, num::NonZeroU64};
 
 pub type ObjectId = u32;
 type BindGroupKey = u64;
@@ -92,6 +92,72 @@ impl_object_handle!(BindGroupLayoutId);
 pub struct PipelineLayoutId(ObjectId);
 impl_object_handle!(PipelineLayoutId);
 
+/// A wgpu buffer reference with a specific slice range
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(crate) struct BufferSlice {
+    pub(crate) buffer: wgpu::Buffer,
+    pub(crate) offset: u64,
+    pub(crate) size: Option<NonZeroU64>
+}
+
+/// A wgpu texture which combines a texture and a view
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(crate) struct Texture {
+    pub(crate) texture: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
+}
+
+impl Texture {
+    pub(crate) fn new(texture: wgpu::Texture) -> Self {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        
+        Self {
+            texture,
+            view
+        }
+    }
+}
+
+impl BufferSlice {
+    pub(crate) fn new_slice(buffer: wgpu::Buffer, offset: u64, size: Option<NonZeroU64>) -> Option<Self> {
+        if offset >= buffer.size() || size.map(|s| s.get()).unwrap_or(0) > buffer.size() {
+            return None;
+        }
+        
+        Some(Self {
+            buffer,
+            offset,
+            size
+        })
+    }
+    
+    pub(crate) fn new(buffer: wgpu::Buffer) -> Self {
+        Self {
+            buffer, 
+            offset: 0, 
+            size: None
+        }
+    }
+
+    /// Slice this buffer into a new one
+    pub(crate) fn slice(&self, offset: u64, size: Option<NonZeroU64>) -> Option<Self> {
+        Self::new_slice(self.buffer.clone(), offset, size)
+    }
+
+    /// Convert this buffer into a wgpu slice
+    pub(crate) fn to_slice(&self) -> wgpu::BufferSlice<'_> {
+        match self.size {
+            Some(size) => self.buffer.slice(self.offset..size.get()),
+            None => self.buffer.slice(self.offset..)
+        }        
+    }
+}
+
+impl From<wgpu::Buffer> for BufferSlice {
+    fn from(value: wgpu::Buffer) -> Self {
+        Self::new(value)
+    }
+}
 
 /// General object storage
 pub(crate) struct ObjectStorage {
@@ -100,13 +166,16 @@ pub(crate) struct ObjectStorage {
     /// Surface textures are simply reserved handles
     surface_textures: HashMap<ObjectId, ()>,
 
-    textures: HashMap<ObjectId, wgpu::Texture>,
-    buffers: HashMap<ObjectId, wgpu::Buffer>,
+    textures: HashMap<ObjectId, Texture>,
+    buffers: HashMap<ObjectId, BufferSlice>,
     samplers: HashMap<ObjectId, wgpu::Sampler>,
     shaders: HashMap<ObjectId, wgpu::ShaderModule>,
     rpipelines: HashMap<ObjectId, wgpu::RenderPipeline>,
     pipeline_layouts: HashMap<ObjectId, wgpu::PipelineLayout>,
     bind_group_layouts: HashMap<ObjectId, wgpu::BindGroupLayout>,
+
+    bind_groups: HashMap<BindGroupKey, wgpu::BindGroup>,
+    bind_group_registry: BindGroupRegistry
 }
 
 impl ObjectStorage {
@@ -123,7 +192,28 @@ impl ObjectStorage {
             rpipelines: HashMap::new(),
             pipeline_layouts: HashMap::new(),
             bind_group_layouts: HashMap::new(),
+
+            bind_groups: HashMap::new(),
+            bind_group_registry: BindGroupRegistry::new()
         }
+    }
+
+    /// Check if a bind group for the provided set of objects exists
+    pub fn get_bind_group(&mut self, objects: &[(u32, ObjectId)]) -> Option<wgpu::BindGroup> {
+        let key = self.bind_group_registry.get_bind_group(objects)?;
+
+        self.bind_groups.get(&key).cloned()
+    }
+
+    /// Create a new bind group for the provided set of objects. Can fail if the bind group is already there.
+    /// 
+    /// It returns the same bind group back
+    pub fn make_bind_group(&mut self, objects: &[(u32, ObjectId)], bg: wgpu::BindGroup) -> wgpu::BindGroup {
+        if let Some(key) = self.bind_group_registry.create_bind_group(objects) {
+            self.bind_groups.insert(key, bg.clone());
+        }
+
+        bg
     }
 
     /// Insert a new object into the provided object set and get a new ID (if possible)
@@ -146,9 +236,14 @@ impl ObjectStorage {
     /// Remove an object under provided ID (if present) and free its underlying ID.
     /// 
     /// Returns [Some] if the operation was successful
-    fn free_object<T>(id_pool: &mut ObjectIDPool, objects: &mut HashMap<ObjectId, T>, id: ObjectId) -> Option<T> {
+    fn free_object<T>(registry: Option<&mut BindGroupRegistry>, id_pool: &mut ObjectIDPool, objects: &mut HashMap<ObjectId, T>, id: ObjectId) -> Option<T> {
         if let Some(obj) = objects.remove(&id) {
             id_pool.free(id);
+
+            if let Some(registry) = registry {
+                registry.resource_destroyed(id);
+            }
+
             Some(obj)
         } else {
             None
@@ -164,13 +259,13 @@ impl ObjectStorage {
         )
     }
 
-    pub fn new_texture(&mut self, texture: wgpu::Texture) -> TextureId {
+    pub fn new_texture(&mut self, texture: Texture) -> TextureId {
         TextureId(
             Self::new_object(&mut self.id_pool, &mut self.textures, texture)
         )
     }
 
-    pub fn new_buffer(&mut self, buffer: wgpu::Buffer) -> BufferId {
+    pub fn new_buffer(&mut self, buffer: BufferSlice) -> BufferId {
         BufferId(
             Self::new_object(&mut self.id_pool, &mut self.buffers, buffer)
         )
@@ -206,68 +301,68 @@ impl ObjectStorage {
         )
     }
 
-    pub fn get_texture(&self, id: TextureId) -> Option<&wgpu::Texture> {
-        self.textures.get(&id.0)
+    pub fn get_texture(&self, id: TextureId) -> Option<&Texture> {
+        self.textures.get(&id.id())
     }
 
     pub fn get_texture_view(&self, id: TextureId) -> Option<wgpu::TextureView> {
-        self.textures.get(&id.0).map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()))
+        self.textures.get(&id.id()).map(|t| t.view.clone())
     }
 
-    pub fn get_buffer(&self, id: BufferId) -> Option<&wgpu::Buffer> {
-        self.buffers.get(&id.0)
+    pub fn get_buffer(&self, id: BufferId) -> Option<&BufferSlice> {
+        self.buffers.get(&id.id())
     }
 
     pub fn get_sampler(&self, id: SamplerId) -> Option<&wgpu::Sampler> {
-        self.samplers.get(&id.0)
+        self.samplers.get(&id.id())
     }
 
     pub fn get_shader(&self, id: ShaderId) -> Option<&wgpu::ShaderModule> {
-        self.shaders.get(&id.0)
+        self.shaders.get(&id.id())
     }
 
     pub fn get_rpipeline(&self, id: RPipelineId) -> Option<&wgpu::RenderPipeline> {
-        self.rpipelines.get(&id.0)
+        self.rpipelines.get(&id.id())
     }
 
     pub fn get_bind_group_layout(&self, id: BindGroupLayoutId) -> Option<&wgpu::BindGroupLayout> {
-        self.bind_group_layouts.get(&id.0)
+        self.bind_group_layouts.get(&id.id())
     }
 
     pub fn get_pipeline_layout(&self, id: PipelineLayoutId) -> Option<&wgpu::PipelineLayout> {
-        self.pipeline_layouts.get(&id.0)
+        self.pipeline_layouts.get(&id.id())
     }
 
-    pub fn free_texture(&mut self, id: TextureId) -> Option<wgpu::Texture> {
-        Self::free_object(&mut self.id_pool, &mut self.textures, id.0)
+    pub fn free_texture(&mut self, id: TextureId) -> Option<Texture> {
+        Self::free_object(Some(&mut self.bind_group_registry), &mut self.id_pool, &mut self.textures, id.id())
     }
 
-    pub fn free_buffer(&mut self, id: BufferId) -> Option<wgpu::Buffer> {
-        Self::free_object(&mut self.id_pool, &mut self.buffers, id.0)
+    pub fn free_buffer(&mut self, id: BufferId) -> Option<BufferSlice> {
+        Self::free_object(Some(&mut self.bind_group_registry), &mut self.id_pool, &mut self.buffers, id.id())
     }
 
     pub fn free_sampler(&mut self, id: SamplerId) -> Option<wgpu::Sampler> {
-        Self::free_object(&mut self.id_pool, &mut self.samplers, id.0)
+        Self::free_object(Some(&mut self.bind_group_registry), &mut self.id_pool, &mut self.samplers, id.id())
     }
 
     pub fn free_shader(&mut self, id: ShaderId) -> Option<wgpu::ShaderModule> {
-        Self::free_object(&mut self.id_pool, &mut self.shaders, id.0)
+        Self::free_object(None, &mut self.id_pool, &mut self.shaders, id.id())
     }
 
     pub fn free_rpipeline(&mut self, id: RPipelineId) -> Option<wgpu::RenderPipeline> {
-        Self::free_object(&mut self.id_pool, &mut self.rpipelines, id.0)
+        Self::free_object(None, &mut self.id_pool, &mut self.rpipelines, id.id())
     }
     
     pub fn  free_surface_texture(&mut self, id: TextureId) {
-        Self::free_object(&mut self.id_pool, &mut self.surface_textures, id.0);
+        Self::free_object(None, &mut self.id_pool, &mut self.surface_textures, id.id());
     }
 
     pub fn  free_bind_group_layout(&mut self, id: BindGroupLayoutId) {
-        Self::free_object(&mut self.id_pool, &mut self.bind_group_layouts, id.0);
+        Self::free_object(None, &mut self.id_pool, &mut self.bind_group_layouts, id.id());
     }
 
     pub fn free_pipeline_layout(&mut self, id: PipelineLayoutId) {
-        Self::free_object(&mut self.id_pool, &mut self.pipeline_layouts, id.0);
+        Self::free_object(None, &mut self.id_pool, &mut self.pipeline_layouts, id.id());
     }
 }
 
@@ -279,7 +374,7 @@ struct BindGroupRegistry {
     /// Resources mapping to their bind group
     res_to_bind_groups: HashMap<ObjectId, Vec<BindGroupKey>>,
 
-    resource_key_cache: Vec<ObjectId>
+    resource_key_cache: Vec<(u32, ObjectId)>
 }
 
 impl BindGroupRegistry {
@@ -293,12 +388,14 @@ impl BindGroupRegistry {
     }
 
     /// Turn a list of resources into a bind group key
-    fn make_bind_group_key(&mut self, resources: &[ObjectId]) -> BindGroupKey {
+    fn make_bind_group_key(&mut self, resources: &[(u32, ObjectId)]) -> BindGroupKey {
         let mut hasher = DefaultHasher::new();
 
         self.resource_key_cache.clear();
         self.resource_key_cache.extend_from_slice(resources);
-        self.resource_key_cache.sort();
+
+        // Sort by binding slots
+        self.resource_key_cache.sort_by_key(|r| r.0);
 
         for res in self.resource_key_cache.iter().copied() {
             res.hash(&mut hasher);
@@ -323,7 +420,7 @@ impl BindGroupRegistry {
     }
 
     /// Get an existing bind group from the provided list of resources
-    pub fn get_bind_group(&mut self, resources: &[ObjectId]) -> Option<BindGroupKey> {
+    pub fn get_bind_group(&mut self, resources: &[(u32, ObjectId)]) -> Option<BindGroupKey> {
         let bg_key = self.make_bind_group_key(resources);
 
         if self.bind_group_to_res.contains_key(&bg_key) {
@@ -333,7 +430,7 @@ impl BindGroupRegistry {
         }
     }
 
-    pub fn create_bind_group(&mut self, resources: &[ObjectId]) -> Option<BindGroupKey> {
+    pub fn create_bind_group(&mut self, resources: &[(u32, ObjectId)]) -> Option<BindGroupKey> {
         let bg_key = self.make_bind_group_key(resources);
 
         if self.bind_group_to_res.contains_key(&bg_key) {
@@ -341,8 +438,8 @@ impl BindGroupRegistry {
         }
         
         // Create a bind group ref
-        self.bind_group_to_res.insert(bg_key, resources.iter().copied().collect());
-        for res in resources.iter().copied() {
+        self.bind_group_to_res.insert(bg_key, resources.iter().map(|(_, res)| res).copied().collect());
+        for (_, res) in resources.iter().copied() {
 
             self.res_to_bind_groups.entry(res)
                 .or_insert(Vec::with_capacity(4))
@@ -423,48 +520,54 @@ mod tests {
 
 
         // Let's create a bind group
-        let bg1 = reg.create_bind_group(&[texture1, texture2, sampler1]).unwrap();
+        let bg1 = reg.create_bind_group(&[(0, texture1), (1, texture2), (2, sampler1)]).unwrap();
         assert!(reg.bind_group_exists(bg1));
-        assert_eq!(reg.get_bind_group(&[texture1, texture2, sampler1]), Some(bg1));
-        assert_eq!(reg.get_bind_group(&[texture2, texture1, sampler1]), Some(bg1));
+        assert_eq!(reg.get_bind_group(&[(0, texture1), (1, texture2), (2, sampler1)]), Some(bg1));
+        assert_eq!(reg.get_bind_group(&[(1, texture2), (0, texture1), (2, sampler1)]), Some(bg1));
 
         // We cannot create it again
-        assert!(reg.create_bind_group(&[texture1, texture2, sampler1]).is_none());
+        assert!(reg.create_bind_group(&[(0, texture1), (1, texture2), (2, sampler1)]).is_none());
 
         // Even if we reorder resource handles
-        assert!(reg.create_bind_group(&[texture2, texture1, sampler1]).is_none());
+        assert!(reg.create_bind_group(&[(1, texture2), (0, texture1), (2, sampler1)]).is_none());
 
         // Our bind group has 3 resources
         assert_eq!(reg.bind_group_resources(bg1).unwrap(), 3);
-        
-        // And each of the resources has only one bind group
+
+        // But, we can bind under different slot
+        let bg2 = reg.create_bind_group(&[(0, texture1), (3, texture2), (2, sampler1)]).unwrap();
+        assert_ne!(bg1, bg2);
+    
+        // And each of the resources has now 2 bind groups
         for res in &[texture1, texture2, sampler1] {
-            assert_eq!(reg.resource_bind_groups(*res).unwrap(), 1);
+            assert_eq!(reg.resource_bind_groups(*res).unwrap(), 2);
         }
 
         // Let's create another bind group
-        let bg2 = reg.create_bind_group(&[buffer1, texture1, texture2]).unwrap();
+        let bg3 = reg.create_bind_group(&[(0, buffer1), (1, texture1), (2, texture2)]).unwrap();
         
-        // Now our textures have two bind groups
+        // Now our textures have 3 bind groups
         assert_eq!(reg.resource_bind_groups(buffer1).unwrap(), 1);
-        assert_eq!(reg.resource_bind_groups(texture1).unwrap(), 2);
-        assert_eq!(reg.resource_bind_groups(texture2).unwrap(), 2);
+        assert_eq!(reg.resource_bind_groups(texture1).unwrap(), 3);
+        assert_eq!(reg.resource_bind_groups(texture2).unwrap(), 3);
         
 
         // But it takes only one resource to invalidate everything. We'll remove our sampler.
         let bgs = reg.resource_destroyed(sampler1).unwrap();
-        assert_eq!(bgs.len(), 1);
-        assert_eq!(bgs[0], bg1);
+        assert_eq!(bgs.len(), 2);
+        assert!(bgs.contains(&bg1));
+        assert!(bgs.contains(&bg2));
 
-        // Our bind group no longer exists
+        // Our bind groups no longer exist
         assert!(!reg.bind_group_exists(bg1));
+        assert!(!reg.bind_group_exists(bg2));
 
         // Our sampler bind group is gone, but, textures are still there
         assert_eq!(reg.resource_bind_groups(sampler1), None);
         assert_eq!(reg.resource_bind_groups(texture1).unwrap(), 1);
         assert_eq!(reg.resource_bind_groups(texture1).unwrap(), 1);
 
-        // And our second bind group
-        assert!(reg.bind_group_exists(bg2));
+        // And our third bind group
+        assert!(reg.bind_group_exists(bg3));
     }
 }

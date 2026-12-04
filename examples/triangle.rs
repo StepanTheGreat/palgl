@@ -88,7 +88,7 @@ impl MyApp {
         let rpass_builder = palgl::RenderPassBuilder::new();
 
         let vbl = {
-            let mut vbl = palgl::VertexBufferLayouts::new();
+            let mut vbl = palgl::VertexBufferLayout::new();
 
             vbl.push_slot_vertex_buffer(size_of::<Vertex>() as u64, palgl::VertexStepMode::Vertex);
             vbl.push_vertex_attribute(palgl::VertexFormat::Float32x2, 0, 0);
@@ -107,7 +107,7 @@ impl MyApp {
             rpc.push_color_target(ctx.get_surface_texture_format(), Some(palgl::BlendState::Replace), COLOR_WRITES_ALL);
             
             ctx.new_render_pipeline(shader, pipeline_layout, &vbl, &rpc)
-        };
+        }.unwrap();
 
         let vbo = ctx.new_buffer_data(bytemuck::cast_slice(VERTICES), BUFFER_USAGE_COPY_DST | BUFFER_USAGE_VERTEX);
         let ibo = ctx.new_buffer_data(bytemuck::cast_slice(INDICES), BUFFER_USAGE_COPY_DST | BUFFER_USAGE_INDEX);
@@ -135,15 +135,15 @@ impl MyApp {
         self.rpass_builder.set_color_op(Some(&[0.0, 0.0, 0.0, 1.0]), palgl::StoreOp::Store);
         self.rpass_builder.push_color_attachment(&self.ctx, surf_texture);
 
-        self.ctx.begin_render_pass(&mut self.rpass_builder);
+        self.ctx.rpass_begin(&mut self.rpass_builder);
 
-        self.ctx.set_pipeline(self.pipeline);
-        self.ctx.set_vertex_buffer(0, self.vbo);
-        self.ctx.set_index_buffer(self.ibo, palgl::IndexFormat::Uint32);
+        self.ctx.rpass_set_pipeline(self.pipeline);
+        self.ctx.rpass_set_vertex_buffer(0, self.vbo);
+        self.ctx.rpass_set_index_buffer(self.ibo, palgl::IndexFormat::Uint32);
 
-        self.ctx.draw_indexed(0, INDICES.len() as u32, 0, 0, 1);
+        self.ctx.rpass_draw_indexed(0, INDICES.len() as u32, 0, 0, 1);
 
-        self.ctx.end_render_pass();
+        self.ctx.rpass_end();
 
         self.ctx.commit_frame();
     }
@@ -157,7 +157,10 @@ struct WinitApp {
 
 impl ApplicationHandler for WinitApp {
     fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
-        let window = event_loop.create_window(winit::window::WindowAttributes::default()).unwrap();
+        let window = event_loop.create_window(
+            winit::window::WindowAttributes::default()
+                .with_title("Triangle")
+        ).unwrap();
         self.app = Some(MyApp::new(&window));
         self.window = Some(window);
     }
@@ -173,6 +176,10 @@ impl ApplicationHandler for WinitApp {
             winit::event::WindowEvent::RedrawRequested => {
                 if let Some(app) = self.app.as_mut() {
                     app.draw();
+                }
+
+                if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
                 }
             },
             winit::event::WindowEvent::Resized(new_size) => {
@@ -190,6 +197,8 @@ fn main() {
     let eloop = winit::event_loop::EventLoopBuilder::default()
         .build()
         .unwrap();
+
+    eloop.set_control_flow(winit::event_loop::ControlFlow::Poll);
 
     let _ = eloop.run_app(&mut WinitApp::default());
 }

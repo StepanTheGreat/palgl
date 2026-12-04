@@ -428,3 +428,49 @@ decl_enum_clone!(SamplerBindingType of wgpu::SamplerBindingType {
     /// For more info take a look at the analogous functionality in OpenGL: <https://www.khronos.org/opengl/wiki/Sampler_Object#Comparison_mode>.
     Comparison = 3 => Self::Comparison,
 });
+
+decl_enum_clone!(AddressMode of wgpu::AddressMode {
+    /// Clamp the value to the edge of the texture
+    ///
+    /// -0.25 -> 0.0
+    /// 1.25  -> 1.0
+    ClampToEdge = 1 => Self::ClampToEdge,
+    /// Repeat the texture in a tiling fashion
+    ///
+    /// -0.25 -> 0.75
+    /// 1.25 -> 0.25
+    Repeat = 2 => Self::Repeat,
+    /// Repeat the texture, mirroring it every repeat
+    ///
+    /// -0.25 -> 0.25
+    /// 1.25 -> 0.75
+    MirrorRepeat = 3 => Self::MirrorRepeat,
+    /// Clamp the value to the border of the texture
+    /// Requires feature [`Features::ADDRESS_MODE_CLAMP_TO_BORDER`]
+    ///
+    /// -0.25 -> border
+    /// 1.25 -> border
+    ClampToBorder = 4 => Self::ClampToBorder,
+});
+
+decl_enum_clone!(FilterMode of wgpu::FilterMode {
+    /// Nearest neighbor sampling.
+    ///
+    /// This creates a pixelated effect.
+    Nearest = 1 => Self::Nearest,
+    /// Linear Interpolation
+    ///
+    /// This makes textures smooth but blurry.
+    Linear = 2 => Self::Linear,
+});
+
+decl_enum_clone!(MipmapFilterMode of wgpu::MipmapFilterMode {
+    /// Nearest neighbor sampling.
+    ///
+    /// This creates a pixelated effect.
+    Nearest = 1 => Self::Nearest,
+    /// Linear Interpolation
+    ///
+    /// This makes textures smooth but blurry.
+    Linear = 2 => Self::Linear,
+});

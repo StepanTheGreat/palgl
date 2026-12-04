@@ -64,19 +64,19 @@ decl_bit_constants!(wgpu::ShaderStages = ShaderStages => {
 decl_bit_constants!(wgpu::TextureUsages = TextureUsages => {
     /// Allows a texture to be the source in a [`CommandEncoder::copy_texture_to_buffer`] or
     /// [`CommandEncoder::copy_texture_to_texture`] operation.
-    TEXTURE_STORAGE_COPY_SRC => COPY_SRC,
+    TEXTURE_USAGE_COPY_SRC => COPY_SRC,
 
     /// Allows a texture to be the destination in a  [`CommandEncoder::copy_buffer_to_texture`],
     /// [`CommandEncoder::copy_texture_to_texture`], or [`Queue::write_texture`] operation.
-    TEXTURE_STORAGE_COPY_DST => COPY_DST,
+    TEXTURE_USAGE_COPY_DST => COPY_DST,
 
     /// Allows a texture to be a [`BindingType::Texture`] in a bind group.
-    TEXTURE_STORAGE_TEXTURE_BINDING => TEXTURE_BINDING,
+    TEXTURE_USAGE_TEXTURE_BINDING => TEXTURE_BINDING,
 
     /// Allows a texture to be an output attachment of a render pass.
     ///
     /// Consider adding [`TextureUsages::TRANSIENT_ATTACHMENT`] if the contents are not reused.
-    TEXTURE_STORAGE_RENDER_ATTACHMENT => RENDER_ATTACHMENT,
+    TEXTURE_USAGE_RENDER_ATTACHMENT => RENDER_ATTACHMENT,
 });
 
 decl_bit_constants!(wgpu::Backends = Backends => {

@@ -1,6 +1,6 @@
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU32;
 
-use crate::{BufferId, ColorWrites, FrontFace, ObjectId, PolygonMode, PrimitiveTopology, SamplerBindingType, SamplerId, ShaderStages, StencilOperation, TextureFormat, TextureSampleType, TextureViewDimension, VertexFormat, VertexStepMode, ctx::PalCtx, object::TextureId, values::{BlendState, BufferBindingType, CompareFunction, DepthWriteEnabled, IndexFormat, StoreOp}};
+use crate::{BufferId, BufferSlice, ColorWrites, FrontFace, ObjectId, PolygonMode, PrimitiveTopology, SamplerBindingType, SamplerId, ShaderStages, StencilOperation, TextureFormat, TextureSampleType, TextureViewDimension, VertexFormat, VertexStepMode, ctx::PalCtx, object::TextureId, values::{BlendState, BufferBindingType, CompareFunction, DepthWriteEnabled, IndexFormat, StoreOp}};
 
 #[derive(Default, Debug)]
 pub struct RenderPipelineConfig {
@@ -153,9 +153,9 @@ impl VertexBufferLayoutBuilder {
 /// 
 /// ## Usage:
 /// ```
-/// use palgl::{VertexBufferLayouts, VertexFormat, VertexStepMode};
+/// use palgl::{VertexBufferLayout, VertexFormat, VertexStepMode};
 /// 
-/// let mut vblb = VertexBufferLayouts::new();
+/// let mut vblb = VertexBufferLayout::new();
 /// 
 /// // Imagine that we would like to encode this layout:
 /// // [position: float16x2][color: uint8x4]
@@ -178,12 +178,12 @@ impl VertexBufferLayoutBuilder {
 /// assert_eq!(vblb.attributes_of(0), 2); 
 /// 
 /// ```
-pub struct VertexBufferLayouts {
+pub struct VertexBufferLayout {
     buffers: Vec<Option<VertexBufferLayoutBuilder>>,
     attributes: Vec<wgpu::VertexAttribute>
 }
 
-impl VertexBufferLayouts {
+impl VertexBufferLayout {
     pub fn new() -> Self {
         Self {
             buffers: Vec::with_capacity(4),
@@ -252,12 +252,12 @@ impl VertexBufferLayouts {
 }
 
 
-pub struct BindGroupLayoutEntries {
+pub struct BindGroupLayoutBuilder {
     layouts: Vec<wgpu::BindGroupLayoutEntry>,
     binding_ty: Option<wgpu::BindingType>
 }
 
-impl BindGroupLayoutEntries {
+impl BindGroupLayoutBuilder {
     pub fn new() -> Self {
         Self { 
             layouts: Vec::new(),
@@ -268,12 +268,12 @@ impl BindGroupLayoutEntries {
     /// Push a new layout with the currently selected binding type. Resets the internal binding type. 
     /// 
     /// Doesn't do anything if the binding type wasn't set. 
-    pub fn push_layout(&mut self, binding: u32, visibility: ShaderStages, count: u32) {
+    pub fn push_layout(&mut self, binding: u32, visibility: ShaderStages, count: Option<NonZeroU32>) {
         if let Some(ty) = self.binding_ty.take() {
             self.layouts.push(wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::from_bits_truncate(visibility),
-                count: NonZeroU32::new(count),
+                count,
                 ty
             });
         }
@@ -287,11 +287,11 @@ impl BindGroupLayoutEntries {
         });
     }
 
-    pub fn set_binding_type_buffer(&mut self, buffer_binding_type: BufferBindingType, has_dynamic_offset: bool, min_bindning_size: u64) {
+    pub fn set_binding_type_buffer(&mut self, buffer_binding_type: BufferBindingType, has_dynamic_offset: bool) {
         self.binding_ty = Some(wgpu::BindingType::Buffer { 
             ty: buffer_binding_type.into(), 
             has_dynamic_offset, 
-            min_binding_size: NonZeroU64::new(min_bindning_size)
+            min_binding_size: None
         });
     }
 
@@ -478,35 +478,118 @@ impl RenderPassBuilder {
     }
 }
 
+
+enum BindGroupEntry {
+    Buffer(BufferSlice),
+    Texture(wgpu::TextureView),
+    Sampler(wgpu::Sampler),
+}
+
+impl BindGroupEntry {
+    fn to_entry<'a>(&'a self, binding: u32) -> wgpu::BindGroupEntry<'a> {
+
+        let resource = match self {
+            Self::Buffer(buffer) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &buffer.buffer,
+                offset: buffer.offset,
+                size: buffer.size
+            }),
+
+            Self::Sampler(sampler) => wgpu::BindingResource::Sampler(sampler),
+            Self::Texture(view) => wgpu::BindingResource::TextureView(view)
+        };
+
+        wgpu::BindGroupEntry {
+            binding,
+            resource
+        }
+    }
+}
+
 /// A bind group builder used to construct bind groups 
 pub struct BindGroupBuilder {
-    resources: Vec<ObjectId>
+    entries: Vec<(BindGroupEntry, u32)>,
+    entry_objects: Vec<(u32, ObjectId)>,
+
+    dynamic_offsets: Vec<u32>
 }
 
 impl BindGroupBuilder {
     pub fn new() -> Self {
         Self {
-            resources: Vec::new()
+            entries: Vec::new(),
+            entry_objects: Vec::new(),
+            dynamic_offsets: Vec::new()
         }
     }
 
     pub fn len(&self) -> usize {
-        self.resources.len()
+        self.entries.len()
     }
 
-    pub fn push_buffer(&mut self, buffer: BufferId) {
-        self.resources.push(buffer.id());
+    fn _push_buffer(&mut self, ctx: &mut PalCtx, binding: u32, buffer_id: BufferId, dyn_offset: Option<u32>) {
+        if let Some(buffer) = ctx.objects().get_buffer(buffer_id) {
+            self.entries.push((BindGroupEntry::Buffer(buffer.clone()), binding));
+            self.entry_objects.push((binding, buffer_id.id()));
+
+            if let Some(dyn_offset) = dyn_offset {
+                self.dynamic_offsets.push(dyn_offset);
+            }
+        }
     }
 
-    pub fn push_texture(&mut self, texture: TextureId) {
-        self.resources.push(texture.id());
+    pub fn push_buffer(&mut self, ctx: &mut PalCtx, binding: u32, buffer_id: BufferId) {
+        self._push_buffer(ctx, binding, buffer_id, None);
     }
 
-    pub fn push_sampler(&mut self, sampler: SamplerId) {
-        self.resources.push(sampler.id());
+    /// Identical to `push_buffer`, but with a dynamic offset 
+    pub fn push_buffer_offset(&mut self, ctx: &mut PalCtx, binding: u32, buffer_id: BufferId, offset: u32) {
+        self._push_buffer(ctx, binding, buffer_id, Some(offset));
+    }
+
+    pub fn push_texture(&mut self, ctx: &mut PalCtx, binding: u32, texture_id: TextureId) {
+        if let Some(view) = ctx.objects().get_texture_view(texture_id) {
+            self.entries.push((BindGroupEntry::Texture(view), binding));
+            self.entry_objects.push((binding, texture_id.id()));
+        }
+    }
+
+    pub fn push_sampler(&mut self, ctx: &mut PalCtx, binding: u32, sampler_id: SamplerId) {
+        if let Some(sampler) = ctx.objects().get_sampler(sampler_id) {
+            self.entries.push((BindGroupEntry::Sampler(sampler.clone()), binding));
+            self.entry_objects.push((binding, sampler_id.id()));
+        }
     }
 
     pub fn clear(&mut self) {
-        self.resources.clear();
+        self.entries.clear();
+        self.entry_objects.clear();
+        self.dynamic_offsets.clear();
+    }
+
+    /// Get a slice over our object entries
+    /// 
+    /// Useful for figuring out if making a new bind group is worth it
+    pub(crate) fn object_entries(&self) -> &[(u32, ObjectId)] {
+        &self.entry_objects
+    }
+
+    pub(crate) fn dynamic_offsets(&self) -> &[u32] {
+        &self.dynamic_offsets
+    }
+
+    /// Build a bind group from this builder definition.
+    /// 
+    /// Do note that you should only do that if the cache doesn't already exist for the bind group combination.
+    pub(crate) fn make_bind_group(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> wgpu::BindGroup {
+        let mut entries = Vec::new();
+
+        entries.extend(self.entries.iter().map(|(entry, binding)| entry.to_entry(*binding)));
+
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout,
+            entries: &entries
+        })
     }
 }
